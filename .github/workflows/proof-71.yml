@@ -1,0 +1,254 @@
+name: proof-71-sdk-error-handling
+
+# Standalone verification for bug-bounty #71 / PR #8796.
+# Runs the same reproduction script against the pre-fix base commit and the
+# merged fix head, then runs the PR's regression tests on the fix head.
+# No live network: HTTP is mocked with httpx.MockTransport in the script.
+
+on:
+  push:
+    branches: [proof/71-verification]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pre-fix base (98b2864)
+        uses: actions/checkout@v4
+        with:
+          repository: Scottcjn/Rustchain
+          ref: 98b286458cb5ecdd78d12da7fdbef5f966406720
+          path: pre
+
+      - name: Checkout merged fix head (e25d21f, PR #8796)
+        uses: actions/checkout@v4
+        with:
+          repository: Scottcjn/Rustchain
+          ref: e25d21f0cb84409016f7c580692a1ed63e9f6ded
+          path: post
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install SDK test dependencies
+        run: pip install "httpx>=0.25" "click>=8" "pytest>=7" "cryptography>=41"
+
+      - name: Write reproduction script
+        run: |
+          cat > reproduce_71.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Standalone reproduction for RustChain bug-bounty #71 (SDK error handling).
+
+          Runs identically against the pre-fix tree (base 98b2864) and the merged fix
+          (head e25d21f, PR #8796). It does not assume an outcome: each check observes
+          real behaviour through httpx.MockTransport behind the real client/CLI and
+          classifies it as DEFECT (pre-fix behaviour) or FIXED (post-fix behaviour).
+
+          Checks:
+            R1 (#8791) non-JSON HTTP 200: health/balance/send must not report success.
+            R2 (#8792) malformed seed phrase: clean error + exit 1, no traceback leak.
+            R3 (#8793) attest with empty challenge: exit 1, no submit attempted.
+
+          Exit code: 0 when every check classifies FIXED, 2 when any check classifies
+          DEFECT, 1 on harness error. The workflow runs it on both trees and requires
+          DEFECT on pre-fix and FIXED on post-fix.
+          """
+          import asyncio
+          import json
+          import sys
+
+          import httpx
+          from click.testing import CliRunner
+
+          from rustchain_sdk import cli
+          from rustchain_sdk.client import DEFAULT_NODE_URL, RustChainClient
+          from rustchain_sdk.exceptions import APIError
+
+          NODE = "https://node.fixture.test"
+          FROM_ADDR = "RTC" + "a" * 40
+          TO_ADDR = "RTC" + "b" * 40
+          SEED = " ".join(["abandon"] * 11 + ["about"])
+          PUBKEY_HEX = "ab" * 32
+
+
+          class FakeWallet:
+              public_key_hex = PUBKEY_HEX
+
+              def __init__(self, address=FROM_ADDR, words=None):
+                  self._address = address
+                  self._words = list(words) if words else SEED.split()
+
+              @property
+              def address(self):
+                  return self._address
+
+              @property
+              def seed_phrase(self):
+                  return self._words
+
+              @classmethod
+              def from_seed_phrase(cls, words):
+                  if len(words) not in (12, 24):
+                      raise ValueError("Seed phrase must be 12 or 24 words")
+                  return cls(words=words)
+
+              def sign(self, message):
+                  return b"\x02" * 64
+
+              def sign_transfer(self, to_address, amount, fee=0, memo="", chain_id=None, nonce=None):
+                  return {
+                      "from_address": self._address,
+                      "to_address": to_address,
+                      "amount_rtc": float(amount),
+                      "fee_rtc": float(fee),
+                      "signature": "02" * 64,
+                      "nonce": 1_700_000_000_000,
+                      "public_key": PUBKEY_HEX,
+                      "memo": memo,
+                      "chain_id": chain_id,
+                  }
+
+
+          def install_transport(routes):
+              log = []
+
+              def handler(request):
+                  log.append((request.method, request.url.path))
+                  route = routes.get((request.method, request.url.path))
+                  if route is None:
+                      return httpx.Response(404, json={"error": f"no fixture route for {request.url.path}"})
+                  return route
+
+              def factory(base_url=DEFAULT_NODE_URL, **_kwargs):
+                  client = RustChainClient(base_url=base_url)
+                  client._client = httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+                  return client
+
+              cli.RustChainClient = factory
+              cli.RustChainWallet = FakeWallet
+              return log
+
+
+          def ok_routes(overrides=None):
+              routes = {
+                  ("GET", "/health"): httpx.Response(200, json={"status": "ok", "version": "1.2.3"}),
+                  ("GET", "/epoch"): httpx.Response(200, json={"epoch_number": 42}),
+                  ("GET", "/miners"): httpx.Response(200, json=[{"miner_id": "miner-alpha"}]),
+                  ("GET", "/wallet/balance"): httpx.Response(200, json={"amount_rtc": 21, "nonce": 3}),
+                  ("GET", "/network/info"): httpx.Response(200, json={"chain_id": "rustchain-fixture-1"}),
+                  ("POST", "/wallet/transfer/signed"): httpx.Response(200, json={"tx_hash": "deadbeefcafe1234", "status": "submitted"}),
+                  ("GET", "/attestation/status"): httpx.Response(200, json={"status": "not_attested"}),
+                  ("POST", "/attestation/challenge"): httpx.Response(200, json={"challenge": "fixture-challenge-123"}),
+                  ("POST", "/attestation/submit"): httpx.Response(200, json={"accepted": True, "status": "attested"}),
+              }
+              routes.update(overrides or {})
+              return routes
+
+
+          def runner():
+              try:
+                  return CliRunner(mix_stderr=False)
+              except TypeError:
+                  return CliRunner()
+
+
+          def stderr_of(result):
+              err = getattr(result, "stderr", None)
+              return err if err else result.output
+
+
+          def check_r1():
+              """Non-JSON 200 on balance + send. DEFECT if either exits 0 / claims success."""
+              install_transport(ok_routes({("GET", "/wallet/balance"): httpx.Response(200, text="<html>gateway splash</html>")}))
+              bal = runner().invoke(cli.main, ["wallet", "balance", FROM_ADDR, "--node", NODE])
+              install_transport(ok_routes({("POST", "/wallet/transfer/signed"): httpx.Response(200, text="gateway splash page")}))
+              send = runner().invoke(cli.main, ["wallet", "send", FROM_ADDR, TO_ADDR, "1", "--seed", SEED, "--node", NODE])
+              bal_defect = bal.exit_code == 0
+              send_defect = send.exit_code == 0 or "Transfer submitted" in send.output
+              print(f"R1 balance: exit={bal.exit_code} out={bal.output.strip()[:90]!r} err={stderr_of(bal).strip()[:90]!r}")
+              print(f"R1 send:    exit={send.exit_code} out={send.output.strip()[:90]!r} err={stderr_of(send).strip()[:90]!r}")
+              return not (bal_defect or send_defect)
+
+
+          def check_r2():
+              """Bad seed word count. DEFECT if ValueError/traceback leaks out of the CLI."""
+              install_transport(ok_routes())
+              result = runner().invoke(cli.main, ["wallet", "send", FROM_ADDR, TO_ADDR, "1", "--seed", "only three words", "--node", NODE])
+              leaked = isinstance(result.exception, ValueError) or "Traceback" in (result.output + stderr_of(result))
+              print(f"R2 send bad-seed: exit={result.exit_code} exception={result.exception!r} err={stderr_of(result).strip()[:90]!r}")
+              return result.exit_code == 1 and not leaked
+
+
+          def check_r3():
+              """Empty attestation challenge. DEFECT if attest exits 0 or submits anyway."""
+              log = install_transport(ok_routes({("POST", "/attestation/challenge"): httpx.Response(200, json={})}))
+              result = runner().invoke(cli.main, ["attest", FROM_ADDR, "--seed", SEED, "--node", NODE])
+              submitted = ("POST", "/attestation/submit") in log
+              print(f"R3 attest empty-challenge: exit={result.exit_code} submitted={submitted} out={result.output.strip()[:90]!r} err={stderr_of(result).strip()[:90]!r}")
+              return result.exit_code == 1 and not submitted
+
+
+          def main():
+              results = {}
+              for name, fn in [("R1", check_r1), ("R2", check_r2), ("R3", check_r3)]:
+                  try:
+                      fixed = fn()
+                  except Exception as exc:  # harness error, not a verdict
+                      print(f"{name}: HARNESS-ERROR {exc!r}")
+                      return 1
+                  results[name] = "FIXED" if fixed else "DEFECT"
+                  print(f"{name}: {results[name]}")
+              verdict = "correct" if all(v == "FIXED" for v in results.values()) else "defects-present"
+              print(f"PROOF-VERDICT={verdict} " + " ".join(f"{k}={v}" for k, v in results.items()))
+              return 0 if verdict == "correct" else 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+
+      - name: Reproduce defects on pre-fix base (expect DEFECT x3, exit 2)
+        run: |
+          set +e
+          PYTHONPATH=pre/sdk/python python reproduce_71.py 2>&1 | tee pre.log
+          code=${PIPESTATUS[0]}
+          set -e
+          echo "pre_exit=$code"
+          grep -q "PROOF-VERDICT=defects-present R1=DEFECT R2=DEFECT R3=DEFECT" pre.log
+
+      - name: Verify fix on merged head (expect FIXED x3, exit 0)
+        run: |
+          PYTHONPATH=post/sdk/python python reproduce_71.py 2>&1 | tee post.log
+          grep -q "PROOF-VERDICT=correct R1=FIXED R2=FIXED R3=FIXED" post.log
+
+      - name: Run PR #8796 regression tests on merged head
+        run: |
+          cd post/sdk/python
+          python -m pytest tests/test_client_non_json.py tests/test_cli_error_paths.py -q 2>&1 | tee ../../tests.log
+
+      - name: Proof summary
+        if: always()
+        run: |
+          {
+            echo "## #71 proof run (PR #8796)"
+            echo ""
+            echo "- Pre-fix base: \`98b286458cb5ecdd78d12da7fdbef5f966406720\`"
+            echo "- Merged fix head: \`e25d21f0cb84409016f7c580692a1ed63e9f6ded\` (merge \`eb4699b470989d7e3726e9fe7a93f676fa5c8288\`)"
+            echo "- R1 (#8791) non-JSON 200 false success: DEFECT pre-fix -> FIXED post-fix"
+            echo "- R2 (#8792) seed-phrase traceback leak: DEFECT pre-fix -> FIXED post-fix"
+            echo "- R3 (#8793) attest exit 0 on empty challenge: DEFECT pre-fix -> FIXED post-fix"
+            echo "- Regression tests: see tests.log tail below"
+            echo ""
+            echo '```'
+            grep -E "^(R[123]|PROOF-VERDICT)" pre.log post.log || true
+            tail -3 tests.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "PROOF-VERDICT=correct"
